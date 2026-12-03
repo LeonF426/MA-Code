@@ -1,8 +1,7 @@
 """Reproducible projected S-SAM examples for the diagonal linear network.
 
 Run ``python projected_examples.py --example all --paint R_min R_max projection``.
-The distributions below have finite support, so population moments and radii
-are calculated from their probability masses, never estimated from a batch.
+Population moments and radii are computed analytically, never from a batch.
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ import numpy as np
 # Edit this block to run experiments directly from PyCharm.
 # Command-line options, when supplied, override the corresponding values.
 CONFIG = {
-    "example": "all",  # simple, legacy, general_l2, general_l3, or all
+    "example": "all",  # simple, legacy, general_l2, general_l3, continuous_l3, or all
     "paint": ["R_min", "R_max", "projection"],
     "steps": 1200,
     "outer_batch": 32,
@@ -60,10 +59,49 @@ class DiscreteDistribution:
         indices = rng.choice(len(self.y), size=n, p=self.probability)
         return self.x[indices], self.y[indices]
 
+    def moments(self) -> tuple[np.ndarray, np.ndarray, float]:
+        return (self.x.T @ (self.probability[:, None] * self.x),
+                self.x.T @ (self.probability * self.y),
+                float(self.probability @ self.y**2))
+
+    def description(self) -> dict:
+        return {"type": "finite support", "X_atoms": self.x.tolist(),
+                "Y_atoms": self.y.tolist(), "probabilities": self.probability.tolist()}
+
+
+@dataclass(frozen=True)
+class GaussianNonlinearDistribution:
+    """X ~ N(0,Sigma), Y = beta.X + c(X_1^2-Sigma_11) + independent noise."""
+
+    name: str
+    covariance: np.ndarray
+    beta: np.ndarray
+    curvature: float
+    noise_std: float
+
+    def sample(self, rng: np.random.Generator, n: int) -> tuple[np.ndarray, np.ndarray]:
+        x = rng.standard_normal((n, len(self.beta))) @ np.linalg.cholesky(self.covariance).T
+        y = x @ self.beta + self.curvature * (x[:, 0] ** 2 - self.covariance[0, 0])
+        y += self.noise_std * rng.standard_normal(n)
+        return x, y
+
+    def moments(self) -> tuple[np.ndarray, np.ndarray, float]:
+        sigma = self.covariance
+        b = sigma @ self.beta  # Gaussian centered third moments vanish.
+        ey2 = (self.beta @ b + 2 * self.curvature**2 * sigma[0, 0]**2
+               + self.noise_std**2)
+        return sigma, b, float(ey2)
+
+    def description(self) -> dict:
+        return {"type": "continuous Gaussian nonlinear", "X_law": "N(0, covariance)",
+                "covariance": self.covariance.tolist(), "linear_coefficient": self.beta.tolist(),
+                "quadratic_coefficient": self.curvature, "noise_std": self.noise_std,
+                "Y_formula": "beta @ X + curvature * (X[0]**2 - covariance[0,0]) + epsilon; epsilon independent Gaussian"}
+
 
 @dataclass(frozen=True)
 class Example:
-    distribution: DiscreteDistribution
+    distribution: DiscreteDistribution | GaussianNonlinearDistribution
     initial: np.ndarray  # shape (L,d)
 
     @property
@@ -103,6 +141,15 @@ def examples() -> dict[str, Example]:
             ),
             np.array([[-0.8, 0.3], [-0.8, 0.3], [0.8, -0.3]]),
         ),
+        "continuous_l3": Example(
+            GaussianNonlinearDistribution(
+                "continuous_l3", 0.75 * np.eye(4) + 0.25 * np.ones((4, 4)),
+                np.array([1.0, -0.8, 0.6, -0.4]), curvature=0.4, noise_std=0.2,
+            ),
+            np.array([[-0.8, 0.6, 0.5, -0.4],
+                      [-0.8, 0.6, 0.5, -0.4],
+                      [0.8, -0.6, 0.5, -0.4]]),
+        ),
     }
 
 
@@ -112,9 +159,7 @@ def population_numbers(example: Example) -> dict:
     P_min names the ratio inside its definition of R_min. R_max is a radius:
     take the square root of the bound on ||theta||^2 in Lemma 6.4.
     """
-    data = example.distribution
-    sigma = data.x.T @ (data.probability[:, None] * data.x)
-    b = data.x.T @ (data.probability * data.y)
+    sigma, b, ey2 = example.distribution.moments()
     eigenvalues = np.linalg.eigvalsh(sigma)
     lam, sigma_op = float(eigenvalues[0]), float(eigenvalues[-1])
     if lam <= 0:
@@ -128,7 +173,7 @@ def population_numbers(example: Example) -> dict:
     return {
         "L": L, "d": d,
         "Sigma_X": sigma.tolist(), "b_E_XY": b.tolist(),
-        "E_Y_squared": float(data.probability @ data.y**2),
+        "E_Y_squared": ey2,
         "lambda_min": lam, "Sigma_operator_norm": sigma_op,
         "P_min": p_min, "P_crit": p_crit,
         "R_min": float(np.sqrt(L) * p_min ** (1 / L)),
@@ -150,7 +195,8 @@ def population_loss(weights: np.ndarray, eta: float, numbers: dict) -> float | n
     return base + sharpness
 
 
-def nested_gradient(weights: np.ndarray, eta: float, data: DiscreteDistribution,
+def nested_gradient(weights: np.ndarray, eta: float,
+                    data: DiscreteDistribution | GaussianNonlinearDistribution,
                     outer_batch: int, inner_batch: int,
                     rng: np.random.Generator) -> np.ndarray:
     """One g_k: independent Z_a, and independent xi_(a,s) for each Z_a."""
@@ -198,39 +244,112 @@ def projected_iteration(example: Example, numbers: dict, *, steps: int, outer_ba
 RADII = ("R_min", "R_max", "projection")
 
 
+def plot_multilayer(example: Example, path: np.ndarray, numbers: dict, radius: float,
+                    paint: tuple[str, ...] | list[str], filename: Path, eta0: float) -> None:
+    """Use product space and exact full-parameter diagnostics; no parameter slice."""
+    products = np.prod(path, axis=1)
+    optimum = np.asarray(numbers["least_squares_product"])
+    indices = np.arange(len(path))
+    sigma = np.asarray(numbers["Sigma_X"])
+    b = np.asarray(numbers["b_E_XY"])
+    minimum_loss = numbers["E_Y_squared"] - b @ optimum
+    fig, axes = plt.subplots(2, 2, figsize=(13, 9))
+    ax_product, ax_norm, ax_loss, ax_balance = axes.flat
+    if example.d == 2:
+        # L(theta) is exactly a function of its two products: this is the
+        # landscape traversed by the displayed product trajectory.
+        lo = np.minimum(products.min(axis=0), optimum)
+        hi = np.maximum(products.max(axis=0), optimum)
+        padding = np.maximum((hi - lo) * .22, .15)
+        x, y = np.meshgrid(np.linspace(lo[0] - padding[0], hi[0] + padding[0], 230),
+                           np.linspace(lo[1] - padding[1], hi[1] + padding[1], 230))
+        p = np.stack((x, y), axis=-1)
+        gap = np.einsum("...i,ij,...j->...", p - optimum, sigma, p - optimum)
+        ax_product.contourf(x, y, gap, levels=30, cmap="bone")
+        ax_product.plot(products[:, 0], products[:, 1], color="#e3563f", lw=1.6)
+        sampled = indices[::max(1, len(path) // 35)]
+        dots = ax_product.scatter(products[sampled, 0], products[sampled, 1],
+                                  c=sampled, cmap="plasma", s=17, zorder=3)
+        fig.colorbar(dots, ax=ax_product, label="iteration k", fraction=.046)
+        ax_product.scatter(*products[0], color="#56c575", edgecolors="black", s=70,
+                           zorder=4, label="start")
+        ax_product.scatter(*products[-1], color="#f6ce4b", edgecolors="black", s=70,
+                           zorder=4, label="end")
+        ax_product.scatter(*optimum, marker="*", color="white", edgecolors="black",
+                           s=180, zorder=4, label="least-squares product")
+        ax_product.set(xlabel=r"$p_1 = \prod_\ell w_{\ell,1}$",
+                       ylabel=r"$p_2 = \prod_\ell w_{\ell,2}$",
+                       title=r"Actual product path on $L(p)-\min L$")
+        ax_product.legend(fontsize=8)
+    else:
+        # In four product dimensions, show all coordinates against their
+        # exact targets instead of projecting onto a misleading loss slice.
+        for i in range(example.d):
+            line, = ax_product.plot(indices, products[:, i], label=fr"$p_{i+1}$")
+            ax_product.axhline(optimum[i], color=line.get_color(), ls="--", lw=1)
+        ax_product.set(xlabel="iteration k", ylabel="product coordinate",
+                       title="All product coordinates (dashed: least-squares targets)")
+        ax_product.legend(ncol=2, fontsize=8)
+
+    norms = np.linalg.norm(path.reshape(len(path), -1), axis=1)
+    ax_norm.plot(indices, norms, color="#e3563f", label=r"$\|\theta_k\|_2$")
+    colors = {"R_min": "#4287c2", "R_max": "#ffab45", "projection": "#aa64bd"}
+    for key in paint:
+        value = radius if key == "projection" else numbers[key]
+        ax_norm.axhline(value, color=colors[key],
+                        linestyle="--" if key == "R_max" else (":" if key == "projection" else "-"),
+                        label=f"{key} = {value:.3f}")
+    ax_norm.set(xlabel="iteration k", ylabel=r"full $\|\theta_k\|_2$",
+                title="Full parameter norm and selected ball radii")
+    ax_norm.legend(fontsize=8)
+
+    unregularized = np.asarray([population_loss(w, 0, numbers) for w in path])
+    regularized = np.asarray([population_loss(w, eta0 / (k + 1) ** CONFIG["eta_decay"], numbers)
+                              for k, w in enumerate(path)])
+    ax_loss.plot(indices, np.maximum(unregularized - minimum_loss, 1e-12),
+                 label=r"$L(\theta_k)-\min L$")
+    ax_loss.plot(indices, np.maximum(regularized - minimum_loss, 1e-12),
+                 label=r"$L_R(\eta_k,\theta_k)-\min L$")
+    ax_loss.set_yscale("log")
+    ax_loss.set(xlabel="iteration k", ylabel="population loss gap (log scale)",
+                title="Exact population losses")
+    ax_loss.legend(fontsize=8)
+
+    imbalance = np.sum(np.diff(path**2, axis=1)**2, axis=(1, 2))
+    ax_balance.plot(indices, imbalance, color="#497fbb")
+    ax_balance.set(xlabel="iteration k", ylabel=r"$\sum_\ell\|W_{\ell+1}^2-W_\ell^2\|_F^2$",
+                   title="Layer imbalance")
+    fig.suptitle(f"{example.distribution.name}: L={example.L}, d={example.d}")
+    fig.tight_layout()
+    filename.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(filename, dpi=170)
+    plt.close(fig)
+
+
 def plot_example(example: Example, path: np.ndarray, numbers: dict, radius: float,
-                 paint: tuple[str, ...] | list[str], filename: Path, eta: float) -> None:
+                 paint: tuple[str, ...] | list[str], filename: Path, eta0: float) -> None:
     unknown = set(paint) - set(RADII)
     if unknown:
         raise ValueError(f"Unknown radii {sorted(unknown)}; choose from {RADII}.")
-    # For L>2 or d>1, coordinates (w_1,1, w_2,1) are a projection.
-    two_dimensional = example.initial.size == 2
+    if example.initial.size != 2:
+        plot_multilayer(example, path, numbers, radius, paint, filename, eta0)
+        return
+    eta = eta0 / len(path) ** CONFIG["eta_decay"]
     xy = np.column_stack((path[:, 0, 0], path[:, 1, 0]))
-    fig, axes = plt.subplots(1, 1 if two_dimensional else 2,
-                             figsize=(7, 6) if two_dimensional else (12, 5))
-    ax = axes if two_dimensional else axes[0]
+    fig, ax = plt.subplots(figsize=(7, 6))
     displayed = [numbers[key] if key != "projection" else radius for key in paint]
     extent = max(1.2, np.abs(xy).max() * 1.2, *(v * 1.08 for v in displayed))
     grid = np.linspace(-extent, extent, 260)
     u, v = np.meshgrid(grid, grid)
-    if two_dimensional:
-        # Both coordinates vary over the entire parameter space.
-        weights = np.stack((u, v), axis=-1)[..., :, None]
-        contours = population_loss(weights, eta, numbers)
-        ax.contourf(u, v, contours, 35, cmap="bone", alpha=0.9)
-        product = numbers["least_squares_product"][0]
-        ax.contour(u, v, u * v, levels=[product], colors=["#78d091"], linewidths=1)
-    else:
-        # A genuine 2D slice: other coordinates fixed at the initial weights.
-        weights = np.broadcast_to(example.initial, u.shape + example.initial.shape).copy()
-        weights[..., 0, 0] = u
-        weights[..., 1, 0] = v
-        ax.contourf(u, v, population_loss(weights, eta, numbers), 35, cmap="bone", alpha=0.9)
+    weights = np.stack((u, v), axis=-1)[..., :, None]
+    contours = population_loss(weights, eta, numbers)
+    ax.contourf(u, v, contours, 35, cmap="bone", alpha=0.9)
+    product = numbers["least_squares_product"][0]
+    ax.contour(u, v, u * v, levels=[product], colors=["#78d091"], linewidths=1)
     colors = {"R_min": "#4287c2", "R_max": "#ffab45", "projection": "#aa64bd"}
     for key in paint:
         value = radius if key == "projection" else numbers[key]
-        # All balls are centered at the origin. For d>1 or L>2 their
-        # displayed circles are projections, not tests of full norm.
+        # Only the scalar examples have a two-dimensional parameter ball.
         ax.add_patch(Circle((0, 0), value, fill=False, lw=2.6 if key == "R_min" else 1.6,
                             linestyle="--" if key == "R_max" else (":" if key == "projection" else "-"),
                             ec=colors[key], label=f"{key} = {value:.3f}"))
@@ -240,35 +359,9 @@ def plot_example(example: Example, path: np.ndarray, numbers: dict, radius: floa
     ax.scatter(*xy[0], s=60, c="#52c974", edgecolors="black", zorder=4, label="start")
     ax.scatter(*xy[-1], s=60, c="#ffdf62", edgecolors="black", zorder=4, label="end")
     ax.set(xlabel=r"$w_{1,1}$", ylabel=r"$w_{2,1}$", xlim=(-extent, extent),
-           ylim=(-extent, extent), title=example.distribution.name +
-           (" (coordinate projection)" if not two_dimensional else ""))
+           ylim=(-extent, extent), title=example.distribution.name)
     ax.set_aspect("equal")
     ax.legend(fontsize=8, loc="upper right")
-    if not two_dimensional:
-        # The theoretical outer bound can be much larger than the trajectory.
-        # Keep a detail view so individual moves remain visible at that scale.
-        detail = ax.inset_axes((0.06, 0.55, 0.34, 0.28))
-        span = max(np.ptp(xy[:, 0]), np.ptp(xy[:, 1]), 0.1)
-        center = (xy.min(axis=0) + xy.max(axis=0)) / 2
-        detail.plot(xy[:, 0], xy[:, 1], color="#f25842", lw=1.6)
-        detail.scatter(*xy[0], c="#52c974", s=28, edgecolors="black", zorder=3)
-        detail.scatter(*xy[-1], c="#ffdf62", s=28, edgecolors="black", zorder=3)
-        detail.set(xlim=(center[0] - span * .8, center[0] + span * .8),
-                   ylim=(center[1] - span * .8, center[1] + span * .8),
-                   title="trajectory detail")
-        detail.set_aspect("equal")
-        detail.tick_params(labelsize=7)
-        ax_norm = axes[1]
-        norms = np.linalg.norm(path.reshape(len(path), -1), axis=1)
-        ax_norm.plot(norms, color="#f25842", label=r"$\|\theta_k\|_2$")
-        for key in paint:
-            value = radius if key == "projection" else numbers[key]
-            ax_norm.axhline(value, color=colors[key],
-                            linestyle="--" if key == "R_max" else (":" if key == "projection" else "-"),
-                            label=f"{key} = {value:.3f}")
-        ax_norm.set(xlabel="iteration k", ylabel=r"full $\|\theta_k\|_2$",
-                    title="Full parameter norm")
-        ax_norm.legend(fontsize=8)
     fig.tight_layout()
     filename.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(filename, dpi=180)
@@ -286,12 +379,10 @@ def run_example(example: Example, output_dir: Path, *, paint: tuple[str, ...] | 
         eta0=eta0, alpha0=alpha0, radius=radius, seed=seed)
     name = example.distribution.name
     plot_example(example, path, numbers, radius, paint, output_dir / f"{name}.png",
-                 eta=eta0 / (steps + 1) ** CONFIG["eta_decay"])
+                 eta0=eta0)
     report = {
         "example": name,
-        "distribution": {"X_atoms": example.distribution.x.tolist(),
-                         "Y_atoms": example.distribution.y.tolist(),
-                         "probabilities": example.distribution.probability.tolist()},
+        "distribution": example.distribution.description(),
         "population": numbers, "projection_radius": radius,
         "paint": list(paint), "steps": steps, "outer_batch": outer_batch,
         "inner_batch": inner_batch, "seed": seed, "eta0": eta0, "alpha0": alpha0,
