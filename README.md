@@ -1,105 +1,87 @@
 # MA-Code
 
-This repository contains the earlier SSAM gradient-descent and ODE plots in
-`main.py`, `utils.py`, and the other experiment files. Their existing entry
-points are unchanged.
+The earlier SSAM gradient-descent and ODE experiments remain in `main.py`,
+`utils.py`, and the other original files. The projected stochastic examples
+are in `projected_examples.py`.
 
-## Projected S-SAM examples
+## Run and configure
 
-Edit the `CONFIG` dictionary near the top of `projected_examples.py` to choose
-examples, radii to paint, step count, batch sizes, schedules, radius, seed,
-and output directory. Run `projected_examples.py` directly in PyCharm, or
-run from the repository root (with the dependencies in `pyproject.toml`):
+Edit `CONFIG` at the top of `projected_examples.py` and run the file directly
+in PyCharm, or use command-line overrides:
 
 ```bash
 python projected_examples.py
-python projected_examples.py --example general_l3 --paint R_min
-python projected_examples.py --example continuous_l3 --paint R_max projection
-python projected_examples.py --example legacy --paint R_min R_max projection
+python projected_examples.py --example general_l3 --paint R_min projection
 python -m unittest -v test_projected_examples
 ```
 
-Command-line options override `CONFIG`. `paint=["R_min"]` shows only that
-radius, and `paint=[]` shows none. All numerical values are calculated and
-written to `<output_dir>/<example>.json` in every run; a PNG is saved beside
-it. The Python API likewise accepts, for example,
-`run_example(examples()["simple"], Path("plots/projected_examples"),
-paint=["R_min"])`.
+`example` selects one of the five cases below or `"all"`. `paint` selects
+which radii are drawn; `paint=["R_min"]` shows only that radius and `paint=[]`
+shows none. All radii are still computed. Each run writes an exact-moment
+report to `plots/projected_examples/<example>.json` and one trajectory figure
+to the PNG beside it.
 
-The five examples currently available are:
+## Data laws
 
-| Name | Layers and coordinates | Exact distribution |
-| --- | --- | --- |
-| `simple` | `L=2, d=1` | `X=±1` equiprobably, `Y=X` |
-| `legacy` | `L=2, d=1` | `X=±1` equiprobably, `Y=3.14159 X`; same `w_*` and population objective as the original plots |
-| `general_l2` | `L=2, d=1` | Four equally likely atoms `(X,Y)=(-2,-1),(-1,0),(1,1),(2,1)`; no exact linear teacher |
-| `general_l3` | `L=3, d=2` | Six equally likely atoms listed below; correlated input coordinates and no exact linear teacher |
-| `continuous_l3` | `L=3, d=4` | Correlated Gaussian inputs, nonlinear response, and independent Gaussian response noise |
+All examples draw **fresh continuous samples** at every outer-batch position:
 
-Each run creates one `<example>.png` and one `<example>.json` in the configured
-output directory. For the three scalar examples, the PNG contains a contour
-plot of the exact population loss at the final perturbation scale, the complete
-projected stochastic iterate path (with marked start, end, and intermediate
-points), and the selected circles centered at zero. The `projection` circle
-has radius `r`. The green contour indicates the least-squares product.
+`X ~ N(0, Sigma_X)` and
+`Y = beta @ X + c * (X[0]**2 - Sigma_X[0,0]) + epsilon`,
+where `epsilon ~ N(0, noise_std**2)` is independent of `X`. The data
+distribution is specified by the parameters of this law; the code stores no
+finite pool of data atoms. `c=0` gives a linear conditional mean. `c>0` makes
+the conditional mean nonlinear, so no exact linear teacher generates `Y`.
 
-For `general_l3`, the four panels show: (1) the **actual** product vector
-`p(theta_k)` on the unregularized population loss `L(p)` in two product
-coordinates, colored by iteration, together with the least-squares product;
-(2) the norm of the **full six-dimensional parameter** against the selected
-ball radii; (3) the unregularized and regularized population loss gaps above
-the least-squares minimum; and (4) squared layer imbalance. The path really
-does lie on the unregularized product-space landscape. The regularized loss
-also depends on the individual factors, so it is shown as a time series.
-These product coordinates are not parameter coordinates: parameter-space
-balls are represented by thresholds on the full norm panel, not by circles
-on the product plot.
-Its six `(X,Y)` atoms, each with probability `1/6`, are
-`((1,0),2)`, `((0,1),-1)`, `((-1,0),-1)`, `((0,-1),0)`,
-`((1,1),2)`, and `((-1,-1),-0.5)`. These give
-`Sigma_X = [[2/3,1/3],[1/3,2/3]]`, `E[XY] = (11/12,1/4)`,
-and `lambda_min = 1/3` exactly.
+| Example | Network | `Sigma_X` | `beta` | `c` | Noise std. |
+| --- | --- | --- | --- | --- | --- |
+| `simple` | `L=2,d=1` | `[1]` | `[1]` | `0` | `0.2` |
+| `legacy` | `L=2,d=1` | `[1]` | `[3.14159]` | `0` | `0.2` |
+| `general_l2` | `L=2,d=1` | `[2.5]` | `[0.5]` | `0.2` | `0.3` |
+| `general_l3` | `L=3,d=2` | `[[2/3,1/3],[1/3,2/3]]` | `[19/12,-5/12]` | `0.3` | `0.2` |
+| `continuous_l3` | `L=3,d=4` | Diagonal `1`, off-diagonal `0.25` | `[1,-0.8,0.6,-0.4]` | `0.4` | `0.2` |
 
-For `continuous_l3` (`d=4`), a four-dimensional product vector has no
-faithful two-dimensional loss contour. The first panel instead tracks **all
-four** product coordinates against their least-squares targets (dashed
-lines); the other three panels retain the full norm, exact losses, and
-imbalance. The JSON records distribution parameters, analytical population
-moments and bounds, configuration, and final result.
+For `simple` and `legacy`, the population loss as a function of weights is
+the original scalar objective plus the constant noise variance `0.04`;
+the gradient and landscape contours otherwise agree with the original
+`w_*` examples. The `beta` vector is the least-squares product target for
+all five examples, even when the response is nonlinear.
 
-The continuous dataset is sampled independently at each outer draw:
-`X ~ N(0, Sigma_X)` with diagonal entries 1 and off-diagonal entries 0.25,
-and `Y = beta @ X + 0.4 * (X[0]**2 - 1) + epsilon` where
-`beta=(1, -0.8, 0.6, -0.4)` and independent `epsilon ~ N(0, 0.2**2)`.
-Its nonlinear term means there is no exact linear teacher for `Y`.
-The Gaussian identities give **exact** `Sigma_X`, `E[XY] = Sigma_X @ beta
-= (0.85, -0.5, 0.55, -0.2)`, and `E[Y**2] = 2.02`; the code computes
-`lambda_min = 0.75`, `||Sigma_X||_op = 1.75`, `P_min = 0.2/1.75`,
-`P_crit = ||E[XY]||/0.75`, `R_min ≈ 0.841`, and `R_max ≈ 3.991`.
-All moments exist. No finite-sample estimate of these bounds is needed.
+Gaussian centered third moments give `b = E[XY] = Sigma_X @ beta`. Also
+`E[Y**2] = beta @ Sigma_X @ beta + 2*c**2*Sigma_X[0,0]**2 + noise_std**2`.
+Thus `Sigma_X`, `b`, and `E[Y**2]` are **analytical population values**, not
+batch estimates. In particular, `general_l3` has `lambda_min=1/3` and
+`b=(11/12,1/4)`; `continuous_l3` has `lambda_min=0.75`,
+`b=(0.85,-0.5,0.55,-0.2)`, `R_min≈0.841`, and `R_max≈3.991`.
 
-The implementation uses the nested estimator from the predraft: it draws
-`N=32` independent data samples and `b=8` independent Gaussian parameter
-perturbations **per data sample** by default. Each step applies
-`theta[k+1] = project_ball(theta[k] - alpha[k] * g[k], r)`, with
-`alpha[k]=0.08/(k+1)^0.65` and `eta[k]=0.7/(k+1)^0.1`. The initial values can
-also be overridden through command-line flags; the decay exponents are in
-`CONFIG`. The default is 1200 steps and a fixed random seed.
-The default projection radius is `r = R_max + 0.5`. The JSON records whether
-projection was active on any step and the largest full parameter norm.
-These defaults illustrate the iteration, but do not certify every convergence
-assumption in the predraft: in particular, the fixed outer batch size does
-not satisfy its summability condition, and the default eta decay does not
-meet the predraft's mixed-sum condition for `L=3`.
+The JSON also reports `P_crit = ||b||/lambda_min`,
+`P_min = min_{i:b_i != 0}|b_i|/||Sigma_X||_op`,
+`R_min = sqrt(L)*P_min**(1/L)`, and
+`R_max = sqrt(L*d)*P_crit**(1/L)`. `P_min` is the ratio inside the
+predraft's definition of `R_min`. In the three scalar cases `R_min=R_max`.
 
-Population quantities are obtained from the **distribution**, not from the
-training batch: `Sigma_X = E[XX^T]`, `b = E[XY]`,
-`lambda_min = lambda_min(Sigma_X)`, `P_crit = ||b||/lambda_min`, and
-`P_min = min_{i:b_i != 0}|b_i|/||Sigma_X||_op`. Here `P_min` names the ratio
-inside the predraft's definition of `R_min`; it is not an additional assumption.
-The plotted radii use
-`R_min = sqrt(L) * P_min^(1/L)` and
-`R_max = sqrt(L*d) * P_crit^(1/L)` (the square root of the bound on the
-**squared** parameter norm). For all three scalar examples these two radii
-coincide exactly; selecting both draws two styles on the same circle.
+## Iteration and plots
 
+At step `k`, the outer batch contains
+`N_k = ceil(32*(k+1)**0.4)` independently drawn data pairs by default.
+Each pair gets `8` independent Gaussian parameter perturbations (inner
+batch), producing the nested estimator `g_k`. The update projects
+`theta[k] - alpha[k]*g_k` onto the centered ball of radius `r`, where
+`alpha[k]=0.08/(k+1)**0.65`, `eta[k]=0.7/(k+1)**0.05`, and the default
+`r=R_max+0.5`. Change these in `CONFIG`; the JSON records both the initial
+and final outer batch sizes. The growing outer batch makes the batch-size
+assumption `sum(alpha_k/N_k)<infinity` hold for these exponents, and the
+mixed sum `sum(alpha_k*eta_k**(2L-2))` diverges for `L=2` and `L=3`.
+The predraft also requires an upper bound on the step-size constant involving
+the smoothness constant; that bound is **not** certified for these defaults.
+
+For the scalar cases, the PNG shows exact regularized population-loss
+contours at the final perturbation scale, the projected iterate path with
+start/end points, and the selected parameter-space circles. For `general_l3`,
+the four panels show the actual two-coordinate product trajectory on the
+unregularized population loss, the full parameter norm and selected radii,
+the exact regularized/unregularized population-loss gaps, and layer imbalance.
+For `continuous_l3`, all four product coordinates are plotted against their
+least-squares targets instead of showing an arbitrary two-coordinate slice;
+the other three panels again show full norm, losses, and imbalance. In both
+`L=3` cases the selected ball radii appear as thresholds on the **full** norm
+plot; circles in product coordinates would not represent parameter balls.

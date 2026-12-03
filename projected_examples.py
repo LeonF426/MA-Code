@@ -26,8 +26,9 @@ CONFIG = {
     "inner_batch": 8,
     "eta0": 0.7,
     "alpha0": 0.08,
-    "eta_decay": 0.1,
+    "eta_decay": 0.05,
     "alpha_decay": 0.65,
+    "outer_batch_growth": 0.4,  # N_k = ceil(outer_batch * (k+1)**growth)
     "radius": None,  # None means R_max + 0.5 for each example
     "seed": 42,
     "output_dir": Path("plots/projected_examples"),
@@ -35,52 +36,31 @@ CONFIG = {
 
 
 @dataclass(frozen=True)
-class DiscreteDistribution:
-    name: str
-    x: np.ndarray  # shape (number of atoms, d)
-    y: np.ndarray  # shape (number of atoms,)
-    probability: np.ndarray
+class Example:
+    """Continuous data law and initialization for an L-layer diagonal model.
 
-    def __post_init__(self):
-        x = np.asarray(self.x, dtype=float)
-        y = np.asarray(self.y, dtype=float)
-        p = np.asarray(self.probability, dtype=float)
-        if x.ndim != 2 or y.shape != (len(x),) or p.shape != (len(x),):
-            raise ValueError("Expected x=(atoms,d), y=(atoms,), probability=(atoms,).")
-        if not np.isfinite(x).all() or not np.isfinite(y).all():
-            raise ValueError("Data atoms must be finite.")
-        if (p < 0).any() or not np.isclose(p.sum(), 1.0):
-            raise ValueError("Probabilities must be nonnegative and sum to one.")
-        object.__setattr__(self, "x", x)
-        object.__setattr__(self, "y", y)
-        object.__setattr__(self, "probability", p)
-
-    def sample(self, rng: np.random.Generator, n: int) -> tuple[np.ndarray, np.ndarray]:
-        indices = rng.choice(len(self.y), size=n, p=self.probability)
-        return self.x[indices], self.y[indices]
-
-    def moments(self) -> tuple[np.ndarray, np.ndarray, float]:
-        return (self.x.T @ (self.probability[:, None] * self.x),
-                self.x.T @ (self.probability * self.y),
-                float(self.probability @ self.y**2))
-
-    def description(self) -> dict:
-        return {"type": "finite support", "X_atoms": self.x.tolist(),
-                "Y_atoms": self.y.tolist(), "probabilities": self.probability.tolist()}
-
-
-@dataclass(frozen=True)
-class GaussianNonlinearDistribution:
-    """X ~ N(0,Sigma), Y = beta.X + c(X_1^2-Sigma_11) + independent noise."""
+    X ~ N(0, covariance), Y = beta @ X + curvature*(X[0]**2-Sigma[0,0])
+    + independent N(0, noise_std**2). Setting curvature=0 gives a linear
+    conditional mean. Each call to sample draws fresh independent data.
+    """
 
     name: str
     covariance: np.ndarray
     beta: np.ndarray
-    curvature: float
-    noise_std: float
+    initial: np.ndarray  # shape (L,d)
+    curvature: float = 0.0
+    noise_std: float = 0.2
+
+    @property
+    def L(self) -> int:
+        return self.initial.shape[0]
+
+    @property
+    def d(self) -> int:
+        return self.initial.shape[1]
 
     def sample(self, rng: np.random.Generator, n: int) -> tuple[np.ndarray, np.ndarray]:
-        x = rng.standard_normal((n, len(self.beta))) @ np.linalg.cholesky(self.covariance).T
+        x = rng.standard_normal((n, self.d)) @ np.linalg.cholesky(self.covariance).T
         y = x @ self.beta + self.curvature * (x[:, 0] ** 2 - self.covariance[0, 0])
         y += self.noise_std * rng.standard_normal(n)
         return x, y
@@ -93,62 +73,38 @@ class GaussianNonlinearDistribution:
         return sigma, b, float(ey2)
 
     def description(self) -> dict:
-        return {"type": "continuous Gaussian nonlinear", "X_law": "N(0, covariance)",
+        return {"type": "continuous", "X_law": "N(0, covariance)",
                 "covariance": self.covariance.tolist(), "linear_coefficient": self.beta.tolist(),
                 "quadratic_coefficient": self.curvature, "noise_std": self.noise_std,
                 "Y_formula": "beta @ X + curvature * (X[0]**2 - covariance[0,0]) + epsilon; epsilon independent Gaussian"}
 
 
-@dataclass(frozen=True)
-class Example:
-    distribution: DiscreteDistribution | GaussianNonlinearDistribution
-    initial: np.ndarray  # shape (L,d)
-
-    @property
-    def L(self) -> int:
-        return self.initial.shape[0]
-
-    @property
-    def d(self) -> int:
-        return self.initial.shape[1]
-
-
 def examples() -> dict[str, Example]:
-    # A Rademacher input gives X^2=1 exactly, matching the old scalar contours.
+    # All five draw fresh Gaussian inputs; output noise also varies by draw.
     def scalar(name: str, target: float) -> Example:
-        return Example(
-            DiscreteDistribution(name, np.array([[-1.0], [1.0]]),
-                                 np.array([-target, target]), np.array([0.5, 0.5])),
-            np.array([[0.0], [-1.0]]),
-        )
+        return Example(name, np.array([[1.0]]), np.array([target]),
+                       np.array([[0.0], [-1.0]]))
 
     return {
         "simple": scalar("simple", 1.0),
         "legacy": scalar("legacy", 3.14159),
-        # Y is not a multiple of X: there is positive irreducible squared loss.
         "general_l2": Example(
-            DiscreteDistribution("general_l2", np.array([[-2.0], [-1.0], [1.0], [2.0]]),
-                                 np.array([-1.0, 0.0, 1.0, 1.0]), np.full(4, 0.25)),
-            np.array([[0.0], [-1.0]]),
+            "general_l2", np.array([[2.5]]), np.array([0.5]),
+            np.array([[0.0], [-1.0]]), curvature=0.2, noise_std=0.3,
         ),
-        # Correlated features, nonzero b in both coordinates, and nonteacher labels.
         "general_l3": Example(
-            DiscreteDistribution(
-                "general_l3",
-                np.array([[1., 0.], [0., 1.], [-1., 0.], [0., -1.],
-                          [1., 1.], [-1., -1.]]),
-                np.array([2., -1., -1., 0., 2., -0.5]), np.full(6, 1 / 6),
-            ),
+            "general_l3", np.array([[2/3, 1/3], [1/3, 2/3]]),
+            np.array([19/12, -5/12]),
             np.array([[-0.8, 0.3], [-0.8, 0.3], [0.8, -0.3]]),
+            curvature=0.3,
         ),
         "continuous_l3": Example(
-            GaussianNonlinearDistribution(
-                "continuous_l3", 0.75 * np.eye(4) + 0.25 * np.ones((4, 4)),
-                np.array([1.0, -0.8, 0.6, -0.4]), curvature=0.4, noise_std=0.2,
-            ),
+            "continuous_l3", 0.75 * np.eye(4) + 0.25 * np.ones((4, 4)),
+            np.array([1.0, -0.8, 0.6, -0.4]),
             np.array([[-0.8, 0.6, 0.5, -0.4],
                       [-0.8, 0.6, 0.5, -0.4],
                       [0.8, -0.6, 0.5, -0.4]]),
+            curvature=0.4,
         ),
     }
 
@@ -159,7 +115,7 @@ def population_numbers(example: Example) -> dict:
     P_min names the ratio inside its definition of R_min. R_max is a radius:
     take the square root of the bound on ||theta||^2 in Lemma 6.4.
     """
-    sigma, b, ey2 = example.distribution.moments()
+    sigma, b, ey2 = example.moments()
     eigenvalues = np.linalg.eigvalsh(sigma)
     lam, sigma_op = float(eigenvalues[0]), float(eigenvalues[-1])
     if lam <= 0:
@@ -195,8 +151,7 @@ def population_loss(weights: np.ndarray, eta: float, numbers: dict) -> float | n
     return base + sharpness
 
 
-def nested_gradient(weights: np.ndarray, eta: float,
-                    data: DiscreteDistribution | GaussianNonlinearDistribution,
+def nested_gradient(weights: np.ndarray, eta: float, data: Example,
                     outer_batch: int, inner_batch: int,
                     rng: np.random.Generator) -> np.ndarray:
     """One g_k: independent Z_a, and independent xi_(a,s) for each Z_a."""
@@ -221,9 +176,10 @@ def project_ball(weights: np.ndarray, radius: float) -> np.ndarray:
 
 def projected_iteration(example: Example, numbers: dict, *, steps: int, outer_batch: int,
                         inner_batch: int, eta0: float, alpha0: float, radius: float,
-                        seed: int) -> tuple[np.ndarray, int]:
-    if steps < 1 or eta0 < 0 or alpha0 <= 0 or radius <= numbers["R_max"]:
-        raise ValueError("Require steps >= 1, eta0 >= 0, alpha0 > 0, r > R_max.")
+                        seed: int, outer_batch_growth: float = 0.4) -> tuple[np.ndarray, int]:
+    if (steps < 1 or eta0 < 0 or alpha0 <= 0 or radius <= numbers["R_max"]
+            or outer_batch_growth < 0):
+        raise ValueError("Require steps >= 1, eta0 >= 0, alpha0 > 0, r > R_max, growth >= 0.")
     if np.linalg.norm(example.initial) > radius:
         raise ValueError("Initial weights must lie in the projection ball.")
     rng = np.random.default_rng(seed)
@@ -233,8 +189,8 @@ def projected_iteration(example: Example, numbers: dict, *, steps: int, outer_ba
     for k in range(steps):
         eta_k = eta0 / (k + 1) ** CONFIG["eta_decay"]
         alpha_k = alpha0 / (k + 1) ** CONFIG["alpha_decay"]
-        g_k = nested_gradient(path[k], eta_k, example.distribution,
-                              outer_batch, inner_batch, rng)
+        n_k = int(np.ceil(outer_batch * (k + 1) ** outer_batch_growth))
+        g_k = nested_gradient(path[k], eta_k, example, n_k, inner_batch, rng)
         candidate = path[k] - alpha_k * g_k
         projected_steps += int(np.linalg.norm(candidate) > radius)
         path[k + 1] = project_ball(candidate, radius)
@@ -319,7 +275,7 @@ def plot_multilayer(example: Example, path: np.ndarray, numbers: dict, radius: f
     ax_balance.plot(indices, imbalance, color="#497fbb")
     ax_balance.set(xlabel="iteration k", ylabel=r"$\sum_\ell\|W_{\ell+1}^2-W_\ell^2\|_F^2$",
                    title="Layer imbalance")
-    fig.suptitle(f"{example.distribution.name}: L={example.L}, d={example.d}")
+    fig.suptitle(f"{example.name}: L={example.L}, d={example.d}")
     fig.tight_layout()
     filename.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(filename, dpi=170)
@@ -359,7 +315,7 @@ def plot_example(example: Example, path: np.ndarray, numbers: dict, radius: floa
     ax.scatter(*xy[0], s=60, c="#52c974", edgecolors="black", zorder=4, label="start")
     ax.scatter(*xy[-1], s=60, c="#ffdf62", edgecolors="black", zorder=4, label="end")
     ax.set(xlabel=r"$w_{1,1}$", ylabel=r"$w_{2,1}$", xlim=(-extent, extent),
-           ylim=(-extent, extent), title=example.distribution.name)
+           ylim=(-extent, extent), title=example.name)
     ax.set_aspect("equal")
     ax.legend(fontsize=8, loc="upper right")
     fig.tight_layout()
@@ -371,20 +327,23 @@ def plot_example(example: Example, path: np.ndarray, numbers: dict, radius: floa
 def run_example(example: Example, output_dir: Path, *, paint: tuple[str, ...] | list[str],
                 steps: int = 1200, outer_batch: int = 32, inner_batch: int = 8,
                 eta0: float = 0.7, alpha0: float = 0.08, radius: float | None = None,
-                seed: int = 42) -> dict:
+                seed: int = 42, outer_batch_growth: float = 0.4) -> dict:
     numbers = population_numbers(example)
     radius = radius if radius is not None else numbers["R_max"] + 0.5
     path, projected_steps = projected_iteration(
         example, numbers, steps=steps, outer_batch=outer_batch, inner_batch=inner_batch,
-        eta0=eta0, alpha0=alpha0, radius=radius, seed=seed)
-    name = example.distribution.name
+        eta0=eta0, alpha0=alpha0, radius=radius, seed=seed,
+        outer_batch_growth=outer_batch_growth)
+    name = example.name
     plot_example(example, path, numbers, radius, paint, output_dir / f"{name}.png",
                  eta0=eta0)
     report = {
         "example": name,
-        "distribution": example.distribution.description(),
+        "distribution": example.description(),
         "population": numbers, "projection_radius": radius,
         "paint": list(paint), "steps": steps, "outer_batch": outer_batch,
+        "outer_batch_growth": outer_batch_growth,
+        "last_outer_batch": int(np.ceil(outer_batch * steps ** outer_batch_growth)),
         "inner_batch": inner_batch, "seed": seed, "eta0": eta0, "alpha0": alpha0,
         "projected_steps": projected_steps, "last_weights": path[-1].tolist(),
         "last_product": np.prod(path[-1], axis=0).tolist(),
@@ -402,6 +361,7 @@ def main() -> None:
                         help="Radii to draw; all values are computed regardless of this selection.")
     parser.add_argument("--steps", type=int, default=CONFIG["steps"])
     parser.add_argument("--outer-batch", type=int, default=CONFIG["outer_batch"])
+    parser.add_argument("--outer-batch-growth", type=float, default=CONFIG["outer_batch_growth"])
     parser.add_argument("--inner-batch", type=int, default=CONFIG["inner_batch"])
     parser.add_argument("--eta0", type=float, default=CONFIG["eta0"])
     parser.add_argument("--alpha0", type=float, default=CONFIG["alpha0"])
@@ -416,7 +376,7 @@ def main() -> None:
         report = run_example(example, args.output_dir, paint=args.paint, steps=args.steps,
                              outer_batch=args.outer_batch, inner_batch=args.inner_batch,
                              eta0=args.eta0, alpha0=args.alpha0, radius=args.radius,
-                             seed=args.seed + index)
+                             seed=args.seed + index, outer_batch_growth=args.outer_batch_growth)
         numbers = report["population"]
         print(f"{report['example']}: lambda_min={numbers['lambda_min']:.6g}, "
               f"P_min={numbers['P_min']:.6g}, P_crit={numbers['P_crit']:.6g}, "

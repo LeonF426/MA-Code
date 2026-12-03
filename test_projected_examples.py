@@ -21,7 +21,7 @@ class ProjectedExamplesTest(unittest.TestCase):
         self.assertAlmostEqual(nonteacher["b_E_XY"][0], 1.25)
         self.assertAlmostEqual(nonteacher["P_min"], 0.5)
         self.assertAlmostEqual(nonteacher["R_min"], 1.0)
-        self.assertAlmostEqual(population_loss(np.array([[1.], [.5]]), 0, nonteacher), .125)
+        self.assertAlmostEqual(population_loss(np.array([[1.], [.5]]), 0, nonteacher), .59)
         higher = population_numbers(cases["general_l3"])
         self.assertAlmostEqual(higher["lambda_min"], 1 / 3)
         self.assertAlmostEqual(higher["Sigma_X"][0][1], 1 / 3)
@@ -35,19 +35,20 @@ class ProjectedExamplesTest(unittest.TestCase):
         self.assertAlmostEqual(continuous["R_min"], np.sqrt(3) * (.2 / 1.75)**(1 / 3))
 
     def test_continuous_moments_match_samples(self):
-        example = examples()["continuous_l3"]
-        x, y = example.distribution.sample(np.random.default_rng(42), 100_000)
-        sigma, b, ey2 = example.distribution.moments()
-        np.testing.assert_allclose(x.T @ x / len(x), sigma, atol=.018)
-        np.testing.assert_allclose(x.T @ y / len(x), b, atol=.018)
-        self.assertAlmostEqual(np.mean(y**2), ey2, delta=.035)
+        for example in examples().values():
+            x, y = example.sample(np.random.default_rng(42), 100_000)
+            sigma, b, ey2 = example.moments()
+            np.testing.assert_allclose(x.T @ x / len(x), sigma, atol=.04)
+            np.testing.assert_allclose(x.T @ y / len(x), b, atol=.04)
+            self.assertAlmostEqual(np.mean(y**2), ey2, delta=.10)
+            self.assertEqual(len(np.unique(x, axis=0)), len(x))
 
     def test_nested_estimator_targets_smoothed_gradient(self):
         case = examples()["general_l3"]
         numbers = population_numbers(case)
         weights = case.initial.copy()
         eta = .25
-        gradient = nested_gradient(weights, eta, case.distribution, 80000, 1,
+        gradient = nested_gradient(weights, eta, case, 80000, 1,
                                    np.random.default_rng(0))
         numerical = np.empty_like(weights)
         for layer, coordinate in np.ndindex(weights.shape):
