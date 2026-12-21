@@ -19,18 +19,18 @@ import numpy as np
 # Edit this block to run experiments directly from PyCharm.
 # Command-line options, when supplied, override the corresponding values.
 CONFIG = {
-    "example": "all",  # simple, legacy, general_l2, general_l3, continuous_l3, or all
+    "example": "general_l3",  # simple, legacy, general_l2, general_l3, continuous_l3, or all
     "paint": ["R_min", "R_max", "projection"],
-    "steps": 1200,
-    "outer_batch": 32,
-    "inner_batch": 8,
-    "eta0": 0.7,
-    "alpha0": 0.08,
-    "eta_decay": 0.05,
-    "alpha_decay": 0.65,
-    "outer_batch_growth": 0.4,  # N_k = ceil(outer_batch * (k+1)**growth)
+    "steps": 10000,
+    "outer_batch": 20,
+    "inner_batch": 10,
+    "eta0": 0.3,
+    "alpha0": 0.4,
+    "eta_decay": 1/8,
+    "alpha_decay": 0.5,
+    "outer_batch_growth": 0.2,  # N_k = ceil(outer_batch * (k+1)**growth)
     "radius": None,  # None means R_max + 0.5 for each example
-    "seed": 42,
+    "seed": 42053213,
     "output_dir": Path("plots/projected_examples"),
 }
 
@@ -90,12 +90,12 @@ def examples() -> dict[str, Example]:
         "legacy": scalar("legacy", 3.14159),
         "general_l2": Example(
             "general_l2", np.array([[2.5]]), np.array([0.5]),
-            np.array([[0.0], [-1.0]]), curvature=0.2, noise_std=0.3,
+            np.array([[0.0], [0.0]]), curvature=0.2, noise_std=0.3,
         ),
         "general_l3": Example(
             "general_l3", np.array([[2/3, 1/3], [1/3, 2/3]]),
             np.array([19/12, -5/12]),
-            np.array([[-0.8, 0.3], [-0.8, 0.3], [0.8, -0.3]]),
+            np.array([[-1.8, 0.4], [-0.4, -1.2], [0.5, 0.0]]),
             curvature=0.3,
         ),
         "continuous_l3": Example(
@@ -233,9 +233,9 @@ def plot_multilayer(example: Example, path: np.ndarray, numbers: dict, radius: f
                            zorder=4, label="end")
         ax_product.scatter(*optimum, marker="*", color="white", edgecolors="black",
                            s=180, zorder=4, label="least-squares product")
-        ax_product.set(xlabel=r"$p_1 = \prod_\ell w_{\ell,1}$",
-                       ylabel=r"$p_2 = \prod_\ell w_{\ell,2}$",
-                       title=r"Actual product path on $L(p)-\min L$")
+        ax_product.set(xlabel=r"$p_1 = \prod_\ell \;  w_{\ell,1}$",
+                       ylabel=r"$p_2 = \prod_\ell \; w_{\ell,2}$",
+                       title=r"Product path on $\mathcal{L}(p)-\min \mathcal{L}$")
         ax_product.legend(fontsize=8)
     else:
         # In four product dimensions, show all coordinates against their
@@ -263,9 +263,9 @@ def plot_multilayer(example: Example, path: np.ndarray, numbers: dict, radius: f
     regularized = np.asarray([population_loss(w, eta0 / (k + 1) ** CONFIG["eta_decay"], numbers)
                               for k, w in enumerate(path)])
     ax_loss.plot(indices, np.maximum(unregularized - minimum_loss, 1e-12),
-                 label=r"$L(\theta_k)-\min L$")
+                 label=r"$\mathcal{L}(\theta_k)-\min \mathcal{L}$")
     ax_loss.plot(indices, np.maximum(regularized - minimum_loss, 1e-12),
-                 label=r"$L_R(\eta_k,\theta_k)-\min L$")
+                 label=r"$\mathcal{L}_R(\eta_k,\theta_k)-\min \mathcal{L}$")
     ax_loss.set_yscale("log")
     ax_loss.set(xlabel="iteration k", ylabel="population loss gap (log scale)",
                 title="Exact population losses")
